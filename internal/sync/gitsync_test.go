@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -45,6 +46,103 @@ func TestSync_TwoClonesConverge(t *testing.T) {
 	assertFile(t, storeA, "pricing/dossier.md", "A-v1")
 	assertNoConflictMarkers(t, storeA)
 	assertNoConflictMarkers(t, storeB)
+}
+
+func TestSync_MergesDisjointDossierSections(t *testing.T) {
+	bare, storeA, storeB := setupPair(t)
+	fsA, fsB := storepkg.NewFSStore(storeA), storepkg.NewFSStore(storeB)
+	if err := fsA.Init(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Truncate(time.Second)
+	d := &core.Dossier{Frontmatter: core.Frontmatter{
+		ID: "dos_sync_sections", Name: "Section merge", Slug: "section-merge",
+		CreatedAt: now, UpdatedAt: now, Status: core.StatusSpark, Priority: core.PriorityMedium,
+	}, DistilledState: core.DistilledState{Body: "# Topic\n\n## Situation\nbase situation\n\n## Findings\nbase findings\n"}}
+	if _, err := fsA.Write(d, ""); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, newSyncer(storeA, bare, "alice"))
+	mustSync(t, newSyncer(storeB, bare, "bob"))
+	if err := fsB.Init(); err != nil {
+		t.Fatal(err)
+	}
+
+	a, revA, err := fsA.Read(d.Frontmatter.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, revB, err := fsB.Read(d.Frontmatter.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.DistilledState.Body = "# Topic\n\n## Situation\nremote situation\n\n## Findings\nbase findings\n"
+	b.DistilledState.Body = "# Topic\n\n## Situation\nbase situation\n\n## Findings\nlocal findings\n"
+	if _, err := fsA.Write(a, revA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fsB.Write(b, revB); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, newSyncer(storeA, bare, "alice"))
+	report := mustSync(t, newSyncer(storeB, bare, "bob"))
+	if len(report.Conflicts) != 0 {
+		t.Fatalf("disjoint section sync conflicts = %d", len(report.Conflicts))
+	}
+	merged, _, err := fsB.Read(d.Frontmatter.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(merged.DistilledState.Body, "remote situation") || !strings.Contains(merged.DistilledState.Body, "local findings") {
+		t.Fatalf("sync lost a section edit: %s", merged.DistilledState.Body)
+	}
+}
+
+func TestSync_ConcurrentSharedFileEditIsReported(t *testing.T) {
+	bare, storeA, storeB := setupPair(t)
+	path := "pricing/artifacts/art_shared.md"
+	writeFile(t, storeA, path, "base")
+	mustSync(t, newSyncer(storeA, bare, "alice"))
+	mustSync(t, newSyncer(storeB, bare, "bob"))
+	writeFile(t, storeA, path, "remote edit")
+	writeFile(t, storeB, path, "local edit")
+	mustSync(t, newSyncer(storeA, bare, "alice"))
+	report := mustSync(t, newSyncer(storeB, bare, "bob"))
+	if len(report.Conflicts) != 1 {
+		t.Fatalf("conflicts = %d, want 1", len(report.Conflicts))
+	}
+	c := report.Conflicts[0]
+	if c.Path != path || string(c.LocalContent) != "local edit" || string(c.RemoteContent) != "remote edit" || c.LocalDeleted || c.RemoteDeleted {
+		t.Fatalf("unexpected conflict record: %+v", c)
+	}
+	assertFile(t, storeB, path, "remote edit")
+}
+
+func TestSync_ConcurrentSharedFileDeleteIsReported(t *testing.T) {
+	bare, storeA, storeB := setupPair(t)
+	path := "pricing/files/shared.txt"
+	writeFile(t, storeA, path, "base")
+	mustSync(t, newSyncer(storeA, bare, "alice"))
+	mustSync(t, newSyncer(storeB, bare, "bob"))
+	writeFile(t, storeB, path, "local edit")
+	if err := os.Chmod(filepath.Join(storeA, path), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(storeA, path)); err != nil {
+		t.Fatal(err)
+	}
+	mustSync(t, newSyncer(storeA, bare, "alice"))
+	report := mustSync(t, newSyncer(storeB, bare, "bob"))
+	if len(report.Conflicts) != 1 {
+		t.Fatalf("conflicts = %d, want 1", len(report.Conflicts))
+	}
+	c := report.Conflicts[0]
+	if c.Path != path || string(c.LocalContent) != "local edit" || !c.RemoteDeleted || c.LocalDeleted {
+		t.Fatalf("unexpected delete conflict: %+v", c)
+	}
+	if _, err := os.Stat(filepath.Join(storeB, path)); !os.IsNotExist(err) {
+		t.Fatalf("remote deletion did not land: %v", err)
+	}
 }
 
 // TestSync_BothModifiedDossierMD (DoD iii): when both machines modify the same
@@ -139,11 +237,8 @@ func TestSync_DivergentSlugRenameFollowsImmutableID(t *testing.T) {
 	}
 	mustSync(t, newSyncer(storeA, bare, "alice"))
 	rep := mustSync(t, newSyncer(storeB, bare, "bob"))
-	if len(rep.Conflicts) != 1 {
-		t.Fatalf("rename/edit merge conflicts = %d, want 1", len(rep.Conflicts))
-	}
-	if rep.Conflicts[0].Path != "clearer-topic/dossier.md" {
-		t.Fatalf("conflict path = %q", rep.Conflicts[0].Path)
+	if len(rep.Conflicts) != 0 {
+		t.Fatalf("rename plus non-overlapping edit conflicts = %d, want 0", len(rep.Conflicts))
 	}
 	if _, err := os.Stat(filepath.Join(storeB, "old-topic")); !os.IsNotExist(err) {
 		t.Fatalf("old path remains after merge: %v", err)
@@ -153,6 +248,8 @@ func TestSync_DivergentSlugRenameFollowsImmutableID(t *testing.T) {
 	}
 	if got, _, err := fsB.Read("clearer-topic"); err != nil || got.Frontmatter.Slug != "clearer-topic" {
 		t.Fatalf("new slug did not resolve renamed dossier: %+v, %v", got, err)
+	} else if got.DistilledState.Body != "bob local edit\n" {
+		t.Fatalf("disjoint body edit lost across rename: %q", got.DistilledState.Body)
 	}
 	assertFile(t, storeB, "clearer-topic/sessions/bob/session.md", "private session")
 	assertNoConflictMarkers(t, storeB)

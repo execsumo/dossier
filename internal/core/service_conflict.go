@@ -2,10 +2,13 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io/fs"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -40,11 +43,21 @@ func (s *Service) ConflictDetail(ctx context.Context, conflictID string) (Confli
 		if !ok {
 			return ConflictDetail{}, NewError(ErrNotFound, "team roster conflict storage is not available")
 		}
-		shared, err := rosterStore.ReadRosterYAML()
-		if err != nil {
-			return ConflictDetail{}, err
+		shared := ""
+		if conflict.SharedDeleted {
+			shared = "[team roster deleted in shared version]"
+		} else {
+			var err error
+			shared, err = rosterStore.ReadRosterYAML()
+			if err != nil {
+				return ConflictDetail{}, err
+			}
 		}
-		diff := GenerateUnifiedDiff(shared, conflict.RejectedBody)
+		mine := conflict.RejectedBody
+		if conflict.RejectedDeleted {
+			mine = "[team roster deleted in preserved version]"
+		}
+		diff := GenerateUnifiedDiff(shared, mine)
 		currentConflict := *conflict
 		currentConflict.DiffAgainstCurrent = diff
 		return ConflictDetail{
@@ -52,9 +65,41 @@ func (s *Service) ConflictDetail(ctx context.Context, conflictID string) (Confli
 			DossierName: "Team roster",
 			DossierSlug: "team",
 			Shared:      shared,
-			Mine:        conflict.RejectedBody,
+			Mine:        mine,
 			Diff:        diff,
 		}, nil
+	}
+	if conflict.Kind == "sync_concurrent_file_edit" && conflict.Path != "" {
+		files, ok := s.store.(SyncConflictFileStore)
+		if !ok {
+			return ConflictDetail{}, NewError(ErrNotFound, "sync conflict file storage is unavailable")
+		}
+		shared := ""
+		if !conflict.SharedDeleted {
+			content, readErr := files.ReadSyncConflictFile(conflict.Path)
+			if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+				return ConflictDetail{}, readErr
+			}
+			if utf8.Valid(content) {
+				shared = string(content)
+			} else {
+				shared = fmt.Sprintf("[binary file; active version is %d bytes]", len(content))
+			}
+		}
+		if conflict.SharedDeleted {
+			shared = "[file deleted in shared version]"
+		}
+		mine := conflict.RejectedBody
+		if conflict.RejectedEncoding == "base64" {
+			mine = "[binary file; preserved version is base64 encoded]"
+		}
+		if conflict.RejectedDeleted {
+			mine = "[file deleted in preserved version]"
+		}
+		diff := GenerateUnifiedDiff(shared, mine)
+		currentConflict := *conflict
+		currentConflict.DiffAgainstCurrent = diff
+		return ConflictDetail{Conflict: currentConflict, DossierName: "Shared file", DossierSlug: conflict.Path, Shared: shared, Mine: mine, Diff: diff}, nil
 	}
 	dossier, _, err := s.store.Read(conflict.DossierID)
 	if err != nil {
@@ -110,6 +155,9 @@ func (s *Service) ResolveConflict(ctx context.Context, req ResolveConflictReq) (
 		}
 		req.Actor = actor
 		return s.resolveRosterConflict(conflict, req)
+	}
+	if conflict.Kind == "sync_concurrent_file_edit" && conflict.Path != "" {
+		return s.resolveSyncFileConflict(conflict, req, actor)
 	}
 
 	dossier, currentRevision, err := s.store.Read(conflict.DossierID)
@@ -201,13 +249,23 @@ func (s *Service) resolveRosterConflict(conflict *Conflict, req ResolveConflictR
 	case ConflictChoiceKeepShared:
 		resolved = *shared
 	case ConflictChoiceRestoreMine:
-		decoded, decodeErr := rosterStore.DecodeRosterYAML(conflict.RejectedBody)
-		if decodeErr != nil {
-			return Result{OK: false}, fmt.Errorf("restore team roster: %w", decodeErr)
-		}
-		resolved = *decoded
-		if err := rosterStore.WriteRoster(&resolved); err != nil {
-			return Result{OK: false}, err
+		if conflict.RejectedDeleted {
+			files, ok := s.store.(SyncConflictFileStore)
+			if !ok {
+				return Result{OK: false}, NewError(ErrNotFound, "sync conflict file storage is unavailable")
+			}
+			if err := files.RemoveSyncConflictFile("team.yaml"); err != nil {
+				return Result{OK: false}, err
+			}
+		} else {
+			decoded, decodeErr := rosterStore.DecodeRosterYAML(conflict.RejectedBody)
+			if decodeErr != nil {
+				return Result{OK: false}, fmt.Errorf("restore team roster: %w", decodeErr)
+			}
+			resolved = *decoded
+			if err := rosterStore.WriteRoster(&resolved); err != nil {
+				return Result{OK: false}, err
+			}
 		}
 	case ConflictChoiceKeepBoth:
 		mine, decodeErr := rosterStore.DecodeRosterYAML(conflict.RejectedBody)
@@ -243,6 +301,70 @@ func (s *Service) resolveRosterConflict(conflict *Conflict, req ResolveConflictR
 		return Result{OK: false}, err
 	}
 	return Result{OK: true, Data: resolved, Warnings: warnings}, nil
+}
+
+func (s *Service) resolveSyncFileConflict(conflict *Conflict, req ResolveConflictReq, actor string) (Result, error) {
+	files, ok := s.store.(SyncConflictFileStore)
+	if !ok {
+		return Result{OK: false}, NewError(ErrNotFound, "sync conflict file storage is unavailable")
+	}
+	before, readErr := files.ReadSyncConflictFile(conflict.Path)
+	beforeExists := readErr == nil
+	if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+		return Result{OK: false}, readErr
+	}
+
+	if req.Choice == ConflictChoiceRestoreMine {
+		var err error
+		if conflict.RejectedDeleted {
+			err = files.RemoveSyncConflictFile(conflict.Path)
+		} else {
+			content := []byte(conflict.RejectedBody)
+			if conflict.RejectedEncoding == "base64" {
+				content, err = base64.StdEncoding.DecodeString(conflict.RejectedBody)
+				if err != nil {
+					return Result{OK: false}, fmt.Errorf("decode preserved conflict bytes: %w", err)
+				}
+			}
+			err = files.WriteSyncConflictFile(conflict.Path, content)
+		}
+		if err != nil {
+			return Result{OK: false}, err
+		}
+	}
+
+	author := req.Author
+	if author == "" {
+		author = s.cfg.Author
+	}
+	now := s.clock.Now()
+	conflict.ResolvedAt, conflict.ResolvedBy, conflict.Choice = &now, author, req.Choice
+	message := fmt.Sprintf("Resolved shared-file conflict %s on %s with %s", conflict.ID, conflict.Path, req.Choice)
+	rollback := func() {
+		if req.Choice != ConflictChoiceRestoreMine {
+			return
+		}
+		if beforeExists {
+			_ = files.WriteSyncConflictFile(conflict.Path, before)
+		} else {
+			_ = files.RemoveSyncConflictFile(conflict.Path)
+		}
+	}
+	var auditErr error
+	if conflict.DossierID == SyncFileConflictID {
+		auditErr = s.appendTeamAudit(actor, AuditEventConflictResolved, message)
+	} else {
+		auditErr = s.store.AppendAudit(conflict.DossierID, AuditEvent{TS: now, Event: AuditEventConflictResolved, Actor: actor, Author: author, DossierID: conflict.DossierID, Message: message})
+	}
+	if auditErr != nil {
+		rollback()
+		return Result{OK: false}, auditErr
+	}
+	if err := s.store.ResolveConflict(conflict.ID, conflict); err != nil {
+		rollback()
+		return Result{OK: false}, err
+	}
+	return Result{OK: true, Data: map[string]any{"path": conflict.Path, "choice": req.Choice}}, nil
 }
 
 func unionRosters(shared, mine Roster) (Roster, []Warning) {

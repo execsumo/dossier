@@ -1234,7 +1234,7 @@ func (s *FSStore) ClearSessionBinding(sessionID string) error {
 func (s *FSStore) WriteConflict(conflict *core.Conflict) error {
 	var lock *FileLock
 	var err error
-	if conflict.DossierID == core.RosterConflictDossierID {
+	if conflict.DossierID == core.RosterConflictDossierID || conflict.DossierID == core.SyncFileConflictID {
 		lock, err = s.lockNamespace()
 	} else {
 		lock, err = s.lockDossier(conflict.DossierID)
@@ -1358,7 +1358,7 @@ func (s *FSStore) ResolveConflict(conflictID string, updated *core.Conflict) err
 	}
 	var lock *FileLock
 	var err error
-	if updated.DossierID == core.RosterConflictDossierID {
+	if updated.DossierID == core.RosterConflictDossierID || updated.DossierID == core.SyncFileConflictID {
 		lock, err = s.lockNamespace()
 	} else {
 		lock, err = s.lockDossier(updated.DossierID)
@@ -1401,7 +1401,7 @@ func (s *FSStore) ResolveConflict(conflictID string, updated *core.Conflict) err
 // conflictsDir returns the active conflict directory for a dossier or the
 // store-root directory used by team.yaml roster conflicts.
 func (s *FSStore) conflictsDir(dossierID string) (string, error) {
-	if dossierID == core.RosterConflictDossierID {
+	if dossierID == core.RosterConflictDossierID || dossierID == core.SyncFileConflictID {
 		return filepath.Join(s.dossierHome, "conflicts"), nil
 	}
 	dossierDir, err := s.findDossierDir(dossierID)
@@ -1409,6 +1409,61 @@ func (s *FSStore) conflictsDir(dossierID string) (string, error) {
 		return "", err
 	}
 	return filepath.Join(dossierDir, "conflicts"), nil
+}
+
+func (s *FSStore) ReadSyncConflictFile(path string) ([]byte, error) {
+	full, err := s.syncConflictPath(path)
+	if err != nil {
+		return nil, err
+	}
+	return os.ReadFile(full)
+}
+
+func (s *FSStore) WriteSyncConflictFile(path string, content []byte) error {
+	full, err := s.syncConflictPath(path)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+		return err
+	}
+	return replaceReadOnlyFile(full, content)
+}
+
+func (s *FSStore) RemoveSyncConflictFile(path string) error {
+	full, err := s.syncConflictPath(path)
+	if err != nil {
+		return err
+	}
+	if err := os.Chmod(full, 0644); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	if err := os.Remove(full); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (s *FSStore) syncConflictPath(path string) (string, error) {
+	if path == "" || path == "." || filepath.IsAbs(path) || strings.Contains(path, "\\") || filepath.Clean(filepath.FromSlash(path)) != filepath.FromSlash(path) {
+		return "", fmt.Errorf("invalid sync conflict path %q", path)
+	}
+	full := filepath.Join(s.dossierHome, filepath.FromSlash(path))
+	if rel, err := filepath.Rel(s.dossierHome, full); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("sync conflict path escapes store: %q", path)
+	}
+	current := s.dossierHome
+	for _, part := range strings.Split(filepath.FromSlash(path), string(filepath.Separator)) {
+		current = filepath.Join(current, part)
+		info, err := os.Lstat(current)
+		if err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("sync conflict path traverses symlink: %q", path)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			return "", err
+		}
+	}
+	return full, nil
 }
 
 // Private helper methods

@@ -263,6 +263,8 @@ type SyncConflict struct {
 	Path           string
 	LocalContent   []byte
 	RemoteContent  []byte
+	LocalDeleted   bool
+	RemoteDeleted  bool
 	LocalRevision  string
 	RemoteRevision string
 }
@@ -338,4 +340,12 @@ type RemoteAccessError interface {
 // is not acceptable while returning an interactive response.
 type LocalSyncStatuser interface {
 	LocalStatus(ctx context.Context) (SyncStatus, error)
+}
+
+// SyncConflictFileStore lets conflict resolution inspect/restore a shared file
+// without giving core direct filesystem access.
+type SyncConflictFileStore interface {
+	ReadSyncConflictFile(path string) ([]byte, error)
+	WriteSyncConflictFile(path string, content []byte) error
+	RemoveSyncConflictFile(path string) error
 }

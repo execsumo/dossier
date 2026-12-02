@@ -12,6 +12,39 @@ import (
 	"time"
 )
 
+func TestSyncConflictFileStoreBoundsPathsAndRestoresFiles(t *testing.T) {
+	home := t.TempDir()
+	store := NewFSStore(home)
+	if err := store.Init(); err != nil {
+		t.Fatal(err)
+	}
+	path := "topic/files/shared.txt"
+	if err := os.MkdirAll(filepath.Join(home, "topic", "files"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, filepath.FromSlash(path)), []byte("shared"), 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteSyncConflictFile(path, []byte("restored")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.ReadSyncConflictFile(path)
+	if err != nil || string(got) != "restored" {
+		t.Fatalf("read = %q, %v", got, err)
+	}
+	if err := store.RemoveSyncConflictFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ReadSyncConflictFile(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read after remove = %v", err)
+	}
+	for _, invalid := range []string{"../outside", "/absolute", "topic/../outside"} {
+		if _, err := store.ReadSyncConflictFile(invalid); err == nil {
+			t.Errorf("accepted unsafe path %q", invalid)
+		}
+	}
+}
+
 func TestReadOnlyReplacementCanReplaceExistingFile(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "dossier.md")

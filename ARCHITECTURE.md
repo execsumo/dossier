@@ -297,6 +297,12 @@ type Syncer interface {
     Create(ctx context.Context, url, branch string) error   // initialize team store and push; on failure moves .git aside
     Clone(ctx context.Context, url, dir string, depth int) error // join; refuses non-main default branch; on failure moves aside
 }
+
+type SyncConflictFileStore interface {
+    ReadSyncConflictFile(path string) ([]byte, error)
+    WriteSyncConflictFile(path string, content []byte) error
+    RemoveSyncConflictFile(path string) error
+}
 ```
 
 Why each is a port:
@@ -304,7 +310,7 @@ Why each is a port:
 - **Searcher** — lets native/ripgrep swap per B5 without core knowing.
 - **Tokenizer** — B4; swappable, mockable (tests assert behavior, not exact counts).
 - **Harness** — isolates the **riskiest, most fragile code** (mutating other tools' config files) behind one interface, and makes the capability matrix a set of table tests against fixture config dirs. Two questions are deliberately kept apart: `Detect()` answers *"what can this device do"* (drives `init`, `doctor`, `dossier harness`), while `ActiveHarnessResolver` answers *"which harness owns this process"* (drives session-scoped reporting — `SessionStartText`, `ContextRefresh`, `Promote`'s transcript warning). Conflating them is what let a Pi session inherit Claude Code's capability map.
-- **Syncer** — isolates the go-git networking/merge engine (B12 Team Sync) behind one interface. `Service.Sync` orchestrates: it calls the port, then routes any both-modified `dossier.md` into the **existing** `conflicts/*.md` machinery via `store.WriteConflict` (`kind: sync_concurrent_edit`) — one conflict mechanism, two triggers (local edit + cross-machine sync). Remote wins the working tree; the local version is preserved; never last-write-wins, never git merge markers. The merge indexes `dossier.md` files by immutable ID before comparing paths, so a slug-directory rename and a concurrent edit reconcile to one canonical directory rather than producing duplicate copies. Remote wins concurrent different rename targets; losing slugs are not retained. Conflicts leave the queue only through `Service.ResolveConflict`, which saves through the normal write path and then has the store *move* the file to `conflicts/resolved/` (no delete). Unresolved-conflict counts everywhere are derived from `Store.ListConflicts`, never from the last sync run.
+- **Syncer** — isolates the go-git networking/merge engine behind one interface. `dossier.md` changes are three-way merged by independent frontmatter fields and level-two Markdown sections; overlapping or structurally ambiguous edits become conflicts. For every other shared path changed on both sides, remote wins the working tree only after local bytes (including delete/modify state) are preserved as a path-aware conflict; no shared-file edit is silently discarded. Machine-local and managed `.gitignore` paths are excluded. Conflict inspection/resolution uses the existing `conflicts/*.md` workflow: keep shared, restore the local bytes/deletion, or keep both by retaining the proposal in the archived conflict record. Filesystem access is behind optional `SyncConflictFileStore`, which rejects traversal and symlink paths. No Git markers are written. Dossier renames are reconciled by immutable ID; remote wins concurrent different rename targets. Resolved conflicts move to `conflicts/resolved/`, never deleted, and unresolved counts derive from stored conflicts rather than the last sync run.
 - **RosterStore (Team MVP M3; B19/B24)** — optional store capability (`ReadRoster`/`WriteRoster`) for the synced `team.yaml`; `RosterAuditStore` appends root-level `team-audit/<author>.log` provenance, and `RosterRollbackStore` snapshot/restore keeps `team create` transactional when its initial push fails. Roster entries default to `human`; explicit agent kinds distinguish headless writers, which cannot be Dossier leads. Team add/remove/kind changes, confirmed create, and join require human actors. The roster is single-writer: `requireRosterManager` in `service_team.go` refuses `team add`/`remove` from anyone but the manager (B25), though the actor identity is provenance, not authentication; `internal/sync/tree.go` treats `team.yaml` like `dossier.md`, so a concurrent edit becomes a `sync_concurrent_roster_edit` conflict (sentinel Dossier id `__team_roster__`) instead of being dropped by remote-wins.
 - **Health (P0-9)** — `Service.Health` runs `Doctor` and projects it into a `HealthSummary`; `HealthSummary.Line(now)` is the only formatter, so `doctor`, `sync --status` and the TUI footer cannot disagree. The TUI runs it as an async `tea.Cmd` with a timeout (on start, on fsnotify refresh throttled to once a minute, and on a one-minute tick), and `Syncer.Status` bounds its remote fetch to 5 s.
 - **Optional capabilities** — `DossierScanner` avoids N+1 point reads without
@@ -408,8 +414,8 @@ Canonicalization must be **deterministic** — same logical content always yield
 1. Read current revision.
 2. If `current == base_revision` → write (atomic protocol §5).
 3. If different:
-   - If **only non-overlapping frontmatter** changed (e.g. one session set `next_action`, another set `status`) → auto-merge, audit, succeed.
-   - Otherwise → write the rejected proposal to `conflicts/<conf_id>.md`, audit `conflict_created`, return `concurrent_edit`. **Never** last-write-wins for Distilled State body.
+   - Merge changed frontmatter fields independently and changed level-two Markdown sections independently. Disjoint edits auto-merge; edits to the same field/section, duplicate section headings, or ambiguous reordering create a conflict. Missing or unreadable base revisions also conflict.
+   - Sync uses the same section merge for divergent `dossier.md` files. Other shared paths that both sides changed are preserved as path-aware file conflicts, including add/delete and modify/delete cases. Remote content is the active copy until explicit resolution; the local proposal stays in the conflict archive.
 
 The read use-cases (`Recall`, `Switch`, `Active`) return the revision so the agent can round-trip it.
 
@@ -418,7 +424,10 @@ The read use-cases (`Recall`, `Switch`, `Active`) return the revision so the age
 ---
 id: conf_...
 dossier_id: dos_...
-kind: distilled_state_concurrent_edit   # or merge_conflict
+kind: distilled_state_concurrent_edit   # merge_conflict, sync_concurrent_edit, or sync_concurrent_file_edit
+path: topic/files/shared.txt            # for a shared-file sync conflict
+rejected_deleted: false                 # true when the preserved side deleted the file
+shared_deleted: false                   # true when the active side deleted the file
 base_revision: rev_...
 attempted_revision: rev_...
 session: sess_...

@@ -28,6 +28,8 @@ func (a *Adapter) Sync(ctx context.Context) (core.SyncReport, error) {
 			Path:           c.Path,
 			LocalContent:   c.LocalContent,
 			RemoteContent:  c.RemoteContent,
+			LocalDeleted:   c.LocalDeleted,
+			RemoteDeleted:  c.RemoteDeleted,
 			LocalRevision:  c.LocalRevision,
 			RemoteRevision: c.RemoteRevision,
 		})

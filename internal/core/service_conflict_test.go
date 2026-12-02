@@ -2,11 +2,91 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
+	"io/fs"
 	"strings"
 	"testing"
 	"time"
 )
+
+type fakeSyncConflictStore struct {
+	*localFakeStore
+	files map[string][]byte
+}
+
+func (s *fakeSyncConflictStore) ReadSyncConflictFile(path string) ([]byte, error) {
+	content, ok := s.files[path]
+	if !ok {
+		return nil, fs.ErrNotExist
+	}
+	return content, nil
+}
+func (s *fakeSyncConflictStore) WriteSyncConflictFile(path string, content []byte) error {
+	s.files[path] = append([]byte(nil), content...)
+	return nil
+}
+func (s *fakeSyncConflictStore) RemoveSyncConflictFile(path string) error {
+	delete(s.files, path)
+	return nil
+}
+
+type sharedFileReportSyncer struct{ report SyncReport }
+
+func (s sharedFileReportSyncer) Sync(context.Context) (SyncReport, error)       { return s.report, nil }
+func (sharedFileReportSyncer) Status(context.Context) (SyncStatus, error)       { return SyncStatus{}, nil }
+func (sharedFileReportSyncer) CheckRemoteEmpty(context.Context, string) error   { return nil }
+func (sharedFileReportSyncer) Create(context.Context, string, string) error     { return nil }
+func (sharedFileReportSyncer) Clone(context.Context, string, string, int) error { return nil }
+
+func TestSyncRoutesRootSharedFileConflict(t *testing.T) {
+	store := &rosterTestStore{localFakeStore: newLocalFakeStore()}
+	service := NewService(store, &mockSearcher{}, &mockTokenizer{}, &mockHarnessRegistry{}, &mockClock{}, Config{Author: "alice"}, sharedFileReportSyncer{report: SyncReport{Conflicts: []SyncConflict{{Path: "team-audit/alice.log", LocalContent: []byte("local"), RemoteContent: []byte("remote")}}}})
+	if _, err := service.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.conflicts) != 1 {
+		t.Fatalf("root shared-file conflicts = %+v", store.conflicts)
+	}
+	var conflict *Conflict
+	for _, item := range store.conflicts {
+		conflict = item
+	}
+	if conflict.DossierID != SyncFileConflictID || conflict.Kind != "sync_concurrent_file_edit" || conflict.Path != "team-audit/alice.log" || conflict.RejectedBody != "local" {
+		t.Fatalf("stored conflict = %+v", conflict)
+	}
+}
+
+func TestSyncFileConflictDetailAndRestore(t *testing.T) {
+	store := &fakeSyncConflictStore{localFakeStore: newLocalFakeStore(), files: map[string][]byte{"topic/files/shared.txt": []byte("shared")}}
+	store.conflicts["conf_file"] = &Conflict{ID: "conf_file", DossierID: "dos_fake_id", Kind: "sync_concurrent_file_edit", Path: "topic/files/shared.txt", RejectedBody: "mine", TS: time.Now()}
+	svc := NewService(store, &mockSearcher{}, &mockTokenizer{}, &mockHarnessRegistry{}, &mockClock{}, Config{Author: "alice"}, nil)
+	detail, err := svc.ConflictDetail(context.Background(), "conf_file")
+	if err != nil || detail.Shared != "shared" || detail.Mine != "mine" || detail.DossierSlug != "topic/files/shared.txt" {
+		t.Fatalf("file conflict detail = %+v, err=%v", detail, err)
+	}
+	if _, err := svc.ResolveConflict(context.Background(), ResolveConflictReq{ConflictID: "conf_file", Choice: ConflictChoiceRestoreMine}); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(store.files["topic/files/shared.txt"]); got != "mine" {
+		t.Fatalf("restored content = %q", got)
+	}
+	if store.resolvedConflicts["conf_file"].Path != "topic/files/shared.txt" {
+		t.Fatal("file conflict was not archived with its path")
+	}
+}
+
+func TestSyncFileConflictRestoresBinaryBytes(t *testing.T) {
+	store := &fakeSyncConflictStore{localFakeStore: newLocalFakeStore(), files: map[string][]byte{"topic/files/blob.bin": {0, 1, 2}}}
+	store.conflicts["conf_binary"] = &Conflict{ID: "conf_binary", DossierID: "dos_fake_id", Kind: "sync_concurrent_file_edit", Path: "topic/files/blob.bin", RejectedEncoding: "base64", RejectedBody: base64.StdEncoding.EncodeToString([]byte{3, 4, 5})}
+	svc := NewService(store, &mockSearcher{}, &mockTokenizer{}, &mockHarnessRegistry{}, &mockClock{}, Config{}, nil)
+	if _, err := svc.ResolveConflict(context.Background(), ResolveConflictReq{ConflictID: "conf_binary", Choice: ConflictChoiceRestoreMine}); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.files["topic/files/blob.bin"]; string(got) != string([]byte{3, 4, 5}) {
+		t.Fatalf("restored bytes = %v", got)
+	}
+}
 
 func TestConflictDetailUsesCurrentSharedBody(t *testing.T) {
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)

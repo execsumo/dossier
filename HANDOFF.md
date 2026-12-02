@@ -25,6 +25,7 @@ Precedence when docs disagree: `BUILD-DECISIONS.md` > `SPEC.md` (mechanics) > `P
 - **Team Sync (B12, ADR 0005): built and sandbox-validated, not live-validated.**
   - Built: a private GitHub repo hidden behind the binary; per-author audit shards; conflict capture; loud sync failures; `gh` sign-in; roster with human and agent kinds; manager-only roster edits.
   - Validated in a sandbox: [`docs/team-sync-validation.md`](docs/team-sync-validation.md) Parts A–C.
+  - Current working tree (not released): stale saves and cross-machine sync merge non-overlapping Dossier fields/sections; overlapping changes and all other concurrent shared-file edits are preserved as path-aware conflicts, including delete/modify and binary-file cases.
   - Not done: live-GitHub validation (Part D, SPEC §14.11) and the two-colleague pilot (Part E). Both need the owner.
 - **Pi: supported through Dossier's own extension** (ADR 0009). Session identity and lifecycle bridging work. One known gap, from a code read not yet confirmed in a live Pi session: the CLI cannot update an existing Dossier's Distilled State, so a Pi agent cannot save mid-session. See `docs/harness-capabilities.md` §2.
 - **Session switcher over herdr (ADR 0014) and repo identity per machine (ADR 0015): shipped** (PRs #31, #32).

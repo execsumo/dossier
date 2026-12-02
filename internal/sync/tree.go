@@ -6,25 +6,29 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"time"
+
+	"dossier/internal/core"
+	"dossier/internal/store"
 
 	"github.com/go-git/go-git/v5"
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
-// isDossierConflictPath reports whether a repo-relative path is a dossier body
-// (<slug>/dossier.md) — the only genuinely multi-writer file, and thus the only
-// path that can produce a real sync conflict. Everything else (managed
-// .gitignore, author-namespaced audit/session shards) is single-writer or
-// managed and takes remote-wins silently.
+// isDossierConflictPath reports dossier markdown files, the only shared files
+// eligible for section-aware merging. Other concurrently changed shared paths
+// are preserved as whole-file conflicts.
 func isDossierConflictPath(path string) bool {
 	return path == "team.yaml" || path == "dossier.md" || strings.HasSuffix(path, "/dossier.md")
 }
 
-// remoteWinsMerge performs the 3-way remote-wins merge. For every file both
-// sides changed since the merge base, the remote version wins the working tree
-// and the local version is captured in a ConflictRecord. Remote-only changes
+// remoteWinsMerge performs the 3-way merge. For every file both sides changed
+// since the merge base, disjoint dossier edits are combined; otherwise the
+// remote version wins the working tree and the local version is captured in a
+// ConflictRecord. Remote-only changes
 // fast-forward into the tree. Local-only changes (already committed) are kept.
 // A single merge commit (parents: local, remote) lands the result. No git
 // merge markers are ever written to the working tree.
@@ -71,21 +75,45 @@ func (g *GitSync) remoteWinsMerge(repo *git.Repository, wt *git.Worktree, local,
 	// canonical slug.
 	both := intersect(localLogical, remoteLogical)
 	conflicts := make([]ConflictRecord, 0, len(both))
+	mergedDossiers := map[string][]byte{}
 	for path := range both {
-		if !isDossierConflictPath(path) {
+		// .gitignore is managed locally and merged with defaults on each run;
+		// independent team-store initialization legitimately has no common base.
+		if path == ".gitignore" || ignored(path) {
 			continue
 		}
-		localContent, _ := blobContent(repo, localTree, localSources[path])
-		remoteContent, _ := blobContent(repo, remoteTree, remoteSources[path])
-		if plan, ok := renamePlanForPath(path, plans); ok {
-			localContent, _ = rewriteRenamedDossier(localContent, plan)
-			remoteContent, _ = rewriteRenamedDossier(remoteContent, plan)
-		}
-		if bytes.Equal(localContent, remoteContent) {
+		localContent, localErr := blobContent(repo, localTree, localSources[path])
+		remoteContent, remoteErr := blobContent(repo, remoteTree, remoteSources[path])
+		localExists, remoteExists := localErr == nil, remoteErr == nil
+		if localExists && remoteExists && bytes.Equal(localContent, remoteContent) {
 			continue
+		}
+		if path == "team.yaml" { // roster policy is merged/resolved by core, never as a dossier file
+			conflicts = append(conflicts, ConflictRecord{Path: path, LocalContent: localContent, RemoteContent: remoteContent,
+				LocalDeleted: !localExists, RemoteDeleted: !remoteExists, LocalRevision: local.Hash.String(), RemoteRevision: remote.Hash.String()})
+			continue
+		}
+		if isDossierConflictPath(path) && localExists && remoteExists {
+			basePath := path
+			plan, hasPlan := renamePlanForPath(path, plans)
+			if hasPlan {
+				localContent, _ = rewriteRenamedDossier(localContent, plan)
+				remoteContent, _ = rewriteRenamedDossier(remoteContent, plan)
+				_, rest := splitDossierPath(path)
+				basePath = plan.basePath + rest
+			}
+			baseContent, _ := blobContent(repo, baseTree, basePath)
+			if hasPlan {
+				baseContent, _ = rewriteRenamedDossier(baseContent, plan)
+			}
+			if merged, ok := mergeDossierFiles(baseContent, localContent, remoteContent); ok {
+				mergedDossiers[path] = merged
+				continue
+			}
 		}
 		conflicts = append(conflicts, ConflictRecord{
 			Path: path, LocalContent: localContent, RemoteContent: remoteContent,
+			LocalDeleted: !localExists, RemoteDeleted: !remoteExists,
 			LocalRevision: local.Hash.String(), RemoteRevision: remote.Hash.String(),
 		})
 	}
@@ -101,7 +129,11 @@ func (g *GitSync) remoteWinsMerge(repo *git.Repository, wt *git.Worktree, local,
 			continue
 		}
 		plan, hasPlan := renamePlanForPath(sourcePath, plans)
-		if entry, err := remoteTree.FindEntry(sourcePath); err == nil && entry != nil && !entry.Hash.IsZero() {
+		if merged, ok := mergedDossiers[destinationPath]; ok {
+			if err := writeWorkingFile(g.cfg.StoreDir, destinationPath, merged); err != nil {
+				return nil, fmt.Errorf("land merged %s: %w", destinationPath, err)
+			}
+		} else if entry, err := remoteTree.FindEntry(sourcePath); err == nil && entry != nil && !entry.Hash.IsZero() {
 			var planPtr *dossierRenamePlan
 			if hasPlan {
 				planPtr = &plan
@@ -238,6 +270,82 @@ func checkoutBlob(repo *git.Repository, tree *object.Tree, storeDir, path string
 
 func removeWorkingFile(storeDir, path string) {
 	_ = os.Remove(filepath.Join(storeDir, filepath.FromSlash(path)))
+}
+
+func writeWorkingFile(storeDir, path string, content []byte) error {
+	full := filepath.Join(storeDir, filepath.FromSlash(path))
+	if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(full, 0o644); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return os.WriteFile(full, content, 0o644)
+}
+
+// mergeDossierFiles merges independent frontmatter fields and level-two body
+// sections. Any overlapping field or section remains a normal sync conflict.
+func mergeDossierFiles(base, local, remote []byte) ([]byte, bool) {
+	baseFM, baseBody, err := store.ParseDossierFile(string(base))
+	if err != nil {
+		return nil, false
+	}
+	localFM, localBody, err := store.ParseDossierFile(string(local))
+	if err != nil {
+		return nil, false
+	}
+	remoteFM, remoteBody, err := store.ParseDossierFile(string(remote))
+	if err != nil {
+		return nil, false
+	}
+
+	mergedFM, ok := mergeFrontmatter(*baseFM, *localFM, *remoteFM)
+	if !ok {
+		return nil, false
+	}
+	mergedBody, ok := core.MergeMarkdownSections(baseBody, localBody, remoteBody)
+	if !ok {
+		return nil, false
+	}
+	formatted, err := store.FormatDossierFile(mergedFM, mergedBody)
+	if err != nil {
+		return nil, false
+	}
+	return []byte(formatted), true
+}
+
+func mergeFrontmatter(base, local, remote core.Frontmatter) (core.Frontmatter, bool) {
+	b, l, r := reflect.ValueOf(base), reflect.ValueOf(local), reflect.ValueOf(remote)
+	merged := reflect.New(b.Type()).Elem()
+	for i := 0; i < b.NumField(); i++ {
+		field := b.Type().Field(i).Name
+		bv, lv, rv := b.Field(i), l.Field(i), r.Field(i)
+		if field == "UpdatedAt" {
+			latest := lv.Interface().(time.Time)
+			if remoteTime := rv.Interface().(time.Time); remoteTime.After(latest) {
+				latest = remoteTime
+			}
+			merged.Field(i).Set(reflect.ValueOf(latest))
+			continue
+		}
+		if field == "Slug" || field == "ID" {
+			if !reflect.DeepEqual(lv.Interface(), rv.Interface()) {
+				return core.Frontmatter{}, false
+			}
+			merged.Field(i).Set(lv)
+			continue
+		}
+		localChanged, remoteChanged := !reflect.DeepEqual(bv.Interface(), lv.Interface()), !reflect.DeepEqual(bv.Interface(), rv.Interface())
+		switch {
+		case !localChanged:
+			merged.Field(i).Set(rv)
+		case !remoteChanged || reflect.DeepEqual(lv.Interface(), rv.Interface()):
+			merged.Field(i).Set(lv)
+		default:
+			return core.Frontmatter{}, false
+		}
+	}
+	return merged.Interface().(core.Frontmatter), true
 }
 
 func mergeCommitMessage(conflicts []ConflictRecord) string {
