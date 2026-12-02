@@ -79,6 +79,37 @@ func TestOptimisticConcurrencyAutoMerge(t *testing.T) {
 	}
 }
 
+func TestOptimisticConcurrencyMergesDisjointSections(t *testing.T) {
+	fakeStore := newLocalFakeStore()
+	svc := NewService(fakeStore, &mockSearcher{}, &mockTokenizer{}, &mockHarnessRegistry{}, &mockClock{now: time.Now()}, Config{DossierHome: "/tmp/dossier-test"}, nil)
+	ctx := context.Background()
+	created, err := svc.Save(ctx, SaveReq{
+		FrontmatterUpdates:     map[string]any{"name": "Section merge"},
+		DistilledStateMarkdown: "# Topic\n\n## Situation\nbase situation\n\n## Findings\nbase findings\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := created.Data.(Revision)
+	_, err = svc.Save(ctx, SaveReq{ID: "dos_fake_id", BaseRevision: base,
+		DistilledStateMarkdown: "# Topic\n\n## Situation\nremote situation\n\n## Findings\nbase findings\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = svc.Save(ctx, SaveReq{ID: "dos_fake_id", BaseRevision: base,
+		DistilledStateMarkdown: "# Topic\n\n## Situation\nbase situation\n\n## Findings\nlocal findings\n"})
+	if err != nil {
+		t.Fatalf("disjoint section save should merge: %v", err)
+	}
+	d, _, err := fakeStore.Read("dos_fake_id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(d.DistilledState.Body, "remote situation") || !strings.Contains(d.DistilledState.Body, "local findings") {
+		t.Fatalf("merged body lost one edit: %s", d.DistilledState.Body)
+	}
+}
+
 func TestOptimisticConcurrencyConflict(t *testing.T) {
 	fakeStore := newLocalFakeStore()
 	tok := &mockTokenizer{}

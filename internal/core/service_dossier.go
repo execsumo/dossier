@@ -414,6 +414,8 @@ func (s *Service) save(ctx context.Context, req SaveReq) (Result, string, error)
 			// Concurrency mismatch! Attempt to read the dossier at the user's base revision.
 			dBase, readRevErr := s.store.ReadRevision(req.ID, req.BaseRevision)
 			hasConflict := false
+			mergedBody := ""
+			bodyMerged := false
 
 			if readRevErr != nil {
 				// Base revision not found, treat as conflict
@@ -424,9 +426,13 @@ func (s *Service) save(ctx context.Context, req SaveReq) (Result, string, error)
 				bodyChangedInStore := (d.DistilledState.Body != dBase.DistilledState.Body)
 				// Did user change body?
 				userBodyChanged := (req.DistilledStateMarkdown != "" && req.DistilledStateMarkdown != dBase.DistilledState.Body)
-				// Overlap conflict if both changed and proposed is different from store
-				if bodyChangedInStore && userBodyChanged && (req.DistilledStateMarkdown != d.DistilledState.Body) {
-					hasConflict = true
+				// Merge edits to different level-two sections; overlapping or
+				// structurally ambiguous edits remain explicit conflicts.
+				if bodyChangedInStore && userBodyChanged && req.DistilledStateMarkdown != d.DistilledState.Body {
+					var mergeOK bool
+					mergedBody, mergeOK = MergeMarkdownSections(dBase.DistilledState.Body, d.DistilledState.Body, req.DistilledStateMarkdown)
+					bodyMerged = mergeOK
+					hasConflict = !mergeOK
 				}
 
 				// Check for frontmatter conflict:
@@ -496,7 +502,11 @@ func (s *Service) save(ctx context.Context, req SaveReq) (Result, string, error)
 
 			// Auto-merge non-overlapping changes!
 			if req.DistilledStateMarkdown != "" && dBase != nil && req.DistilledStateMarkdown != dBase.DistilledState.Body {
-				d.DistilledState.Body = req.DistilledStateMarkdown
+				if bodyMerged {
+					req.DistilledStateMarkdown = mergedBody
+				} else {
+					d.DistilledState.Body = req.DistilledStateMarkdown
+				}
 			}
 			if req.FrontmatterUpdates != nil {
 				applyFrontmatterUpdates(d, req.FrontmatterUpdates)

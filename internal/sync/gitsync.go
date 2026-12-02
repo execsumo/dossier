@@ -115,7 +115,8 @@ type SyncReport struct {
 // anywhere in the store.
 type ConflictRecord struct {
 	// Path is the repo-relative path both sides modified (e.g. "pricing/dossier.md").
-	Path string
+	Path                        string
+	LocalDeleted, RemoteDeleted bool
 	// LocalContent is the local version's full content (captured before remote wins).
 	LocalContent []byte
 	// RemoteContent is the remote version's full content (landed in the working tree).

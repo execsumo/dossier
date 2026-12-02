@@ -2,10 +2,12 @@ package core
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 )
 
 // TeamCreateReq specifies parameters for creating a new team store.
@@ -419,57 +421,58 @@ func (s *Service) Sync(ctx context.Context) (Result, error) {
 
 	var createdConflicts []string
 	for i, conf := range report.Conflicts {
-		slugParts := strings.Split(filepath.ToSlash(conf.Path), "/")
-		slug := slugParts[0] // dossier slug for dossier.md; team.yaml is root-level
+		parts := strings.Split(filepath.ToSlash(conf.Path), "/")
+		slug := ""
+		if len(parts) > 1 {
+			slug = parts[0]
+			if slug == "archive" && len(parts) > 2 {
+				slug = parts[1]
+			}
+		}
 		var targetID, targetName, conflictKind string
-		if conf.Path == "team.yaml" {
-			targetID = RosterConflictDossierID
-			targetName = "Team roster"
-			conflictKind = "sync_concurrent_roster_edit"
-		} else {
+		switch conf.Path {
+		case "team.yaml":
+			targetID, targetName, conflictKind = RosterConflictDossierID, "Team roster", "sync_concurrent_roster_edit"
+		default:
 			fms, listErr := s.store.List("all")
-			if listErr == nil {
+			if listErr == nil && slug != "" {
 				for _, fm := range fms {
 					if fm.Slug == slug {
-						targetID = fm.ID
-						targetName = fm.Name
+						targetID, targetName = fm.ID, fm.Name
 						break
 					}
 				}
 			}
 			if targetID == "" {
-				targetID = slug
+				targetID, targetName, conflictKind = SyncFileConflictID, "Shared store file", "sync_concurrent_file_edit"
+			} else if !conf.LocalDeleted && !conf.RemoteDeleted && (conf.Path == slug+"/dossier.md" || strings.HasPrefix(conf.Path, "archive/") && strings.HasSuffix(conf.Path, "/dossier.md")) {
+				conflictKind = "sync_concurrent_edit"
+			} else {
+				conflictKind = "sync_concurrent_file_edit"
 			}
-			if targetName == "" {
-				targetName = slug
-			}
-			conflictKind = "sync_concurrent_edit"
 		}
 
-		confID := fmt.Sprintf("conf_%s_%s_%d", s.clock.Now().Format("20060102150405"), strings.ReplaceAll(slug, "/", "-"), i)
-		localBody := string(conf.LocalContent)
-		remoteBody := string(conf.RemoteContent)
-		if targetID != RosterConflictDossierID {
-			localBody = conflictBody(localBody)
-			remoteBody = conflictBody(remoteBody)
+		confID := fmt.Sprintf("conf_%s_%s_%d", s.clock.Now().Format("20060102150405"), strings.ReplaceAll(strings.ReplaceAll(conf.Path, "/", "-"), "\\", "-"), i)
+		localBody, remoteBody := string(conf.LocalContent), string(conf.RemoteContent)
+		rejectedEncoding := ""
+		if conflictKind == "sync_concurrent_edit" {
+			localBody, remoteBody = conflictBody(localBody), conflictBody(remoteBody)
+		} else if conflictKind == "sync_concurrent_file_edit" && !utf8.Valid(conf.LocalContent) && !conf.LocalDeleted {
+			localBody, rejectedEncoding = base64.StdEncoding.EncodeToString(conf.LocalContent), "base64"
 		}
 		conflict := &Conflict{
-			ID:                 confID,
-			DossierID:          targetID,
-			Kind:               conflictKind,
-			BaseRevision:       conf.LocalRevision,
-			AttemptedRevision:  conf.RemoteRevision,
-			TS:                 s.clock.Now(),
-			RejectedBody:       localBody,
+			ID: confID, DossierID: targetID, Kind: conflictKind, Path: conf.Path,
+			BaseRevision: conf.LocalRevision, AttemptedRevision: conf.RemoteRevision,
+			TS: s.clock.Now(), RejectedBody: localBody, RejectedEncoding: rejectedEncoding, RejectedDeleted: conf.LocalDeleted, SharedDeleted: conf.RemoteDeleted,
 			DiffAgainstCurrent: GenerateUnifiedDiff(remoteBody, localBody),
 		}
 
 		writeErr := s.store.WriteConflict(conflict)
 		if writeErr == nil {
 			createdConflicts = append(createdConflicts, confID)
-			if targetID == RosterConflictDossierID {
-				if err := s.appendTeamAudit("system:team-sync", AuditEventConflictCreated, fmt.Sprintf("Team roster sync conflict %s was created.", confID)); err != nil {
-					warnings = append(warnings, Warning("Team roster conflict was preserved, but team audit failed: "+err.Error()))
+			if targetID == RosterConflictDossierID || targetID == SyncFileConflictID {
+				if err := s.appendTeamAudit("system:team-sync", AuditEventConflictCreated, fmt.Sprintf("Shared-file sync conflict %s on %s was created.", confID, conf.Path)); err != nil {
+					warnings = append(warnings, Warning("Shared-file sync conflict was preserved, but team audit failed: "+err.Error()))
 				}
 			} else {
 				_ = s.store.AppendAudit(targetID, AuditEvent{
@@ -483,7 +486,7 @@ func (s *Service) Sync(ctx context.Context) (Result, error) {
 					Message:        fmt.Sprintf("Conflict %s created due to sync concurrent edit on %s", confID, conf.Path),
 				})
 			}
-			warnings = append(warnings, Warning(fmt.Sprintf("sync conflict: %s on %s; both versions are kept; resolve it with dossier_conflicts", confID, targetName)))
+			warnings = append(warnings, Warning(fmt.Sprintf("sync conflict: %s on %s (%s); both versions are kept; resolve it with dossier_conflicts", confID, targetName, conf.Path)))
 		} else {
 			warnings = append(warnings, Warning(fmt.Sprintf("failed to write conflict for %s: %v", conf.Path, writeErr)))
 		}
